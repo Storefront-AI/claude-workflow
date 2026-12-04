@@ -1,6 +1,6 @@
 ---
 name: review-round
-description: Advance a pull request by one review round in a fresh session. Fix the blocking findings the latest /review-pr summary lists on the head, push, and run /review-pr. When the review blocks again, start the next round as a new background session in the same worktree, for at most three fix rounds. /finalize-pr starts the first round when it hands off. Use when the user says "/review-round", "run the next round" or "fix the review findings", or after an Auto-fix push needs reviewing.
+description: Advance a pull request by one review round in a fresh session. Fix the blocking findings the latest /review-pr summary lists on the head, push, and run /review-pr. When the review blocks again, start the next round as a new background session in the same worktree, for at most three fix rounds. /finalize-pr starts the first round when it hands off. Use when the user says "/review-round", "run the next round" or "fix the review findings". The Copilot loop starts one by itself once Copilot is done with a head no summary names.
 ---
 
 # Review round
@@ -16,7 +16,7 @@ next round if there is one, and ends.
 The PR is the state between rounds. The latest `/review-pr` summary lists what blocks, with
 `path:line`, and [merge-gate.py](../../scripts/merge-gate.py) counts the rounds from the summaries.
 Nothing is carried in memory or in arguments, so a round can be started by hand, by `/finalize-pr`,
-or by the round before it, and does the same thing.
+by the round before it, or by the Copilot loop, and does the same thing.
 
 ## Input
 
@@ -134,7 +134,8 @@ the summary an earlier round left and take it for this one's.
 Only after §3 posted a summary. Ask the gate again: `merge-gate.py --pr {pr_number}`.
 `.reviewed.summary_url` must be the URL §3 printed; when it is not, **stop** as §3 says.
 
-- `fresh` → `Ready`. Copilot and Auto-fix take it from here. Report and end.
+- `fresh` → `Ready`. Copilot, Auto-fix and the Copilot loop take it from here: the loop starts the
+  next round itself once Auto-fix has pushed and Copilot is done with the new head. Report and end.
 - `blocked` with `.rounds` at **3** or below → start the next round and end this session:
 
   ```bash
@@ -162,7 +163,7 @@ PR:      #{pr_number} — {title}
 Round:   {n} of at most 3 fixes | review only
 Fixed:   {one line per finding fixed, with its commit} | nothing to fix
 Review:  {the /review-pr outcome, and its summary URL}
-Next:    {session {id} runs round {n+1} | Copilot and Auto-fix have it | a person: {why}}
+Next:    {session {id} runs round {n+1} | the Copilot loop has it | a person: {why}}
 ```
 
 ## Rules

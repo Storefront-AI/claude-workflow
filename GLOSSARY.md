@@ -52,6 +52,10 @@ _Avoid_: Copilot approval, Copilot review round
 The cloud Claude Code session that watches one PR once `/review-pr` has marked it ready, and answers each Copilot pass, review comment and failing check by pushing a fix or replying with a reason. Copilot is the only reviewer that sees its commits, so a merge needs a `/review-pr` summary that names the head being merged.
 _Avoid_: autofix bot, cloud reviewer, watcher
 
+**Copilot loop**:
+The local process `/review-pr` starts when it marks a PR ready, one per PR, which holds no model. Each time the Auto-fix session has answered a Copilot pass and pushed, it asks Copilot for the next, up to three; once Copilot is done with a head no `/review-pr` summary names, it starts a review round. It ends when the PR is merged or closed.
+_Avoid_: watcher, poller, daemon, babysitter
+
 **Review round**:
 One fix of what the latest `/review-pr` summary blocked on, one push, and one review of the result, run by `/review-round` in a background session of its own. The PR carries everything between rounds, so no round holds the history of the session that built the Slice. A PR gets at most three rounds after its last `Ready` summary before a person decides.
 _Avoid_: review loop, retry, fix pass

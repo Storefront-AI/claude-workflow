@@ -14,6 +14,9 @@ The snapshot is clean-predicate.py's, plus:
 
   comments   [{author, body, created_at}]   the PR's issue comments
 
+`gather` also records `pull` ({state, draft, merged}) for copilot-loop.py,
+which polls the same snapshot. The verdict does not read it.
+
 Prints JSON and exits 0:
 
   reviewed   {state: fresh | stale | blocked | none, head, summary_url}
@@ -172,6 +175,16 @@ def threads(owner, name, number):
         after = page["pageInfo"]["endCursor"]
 
 
+def review_of(r):
+    """A REST pull request review in the snapshot's shape."""
+    return {
+        "author": (r.get("user") or {}).get("login"),
+        "state": r["state"],
+        "commit_id": r["commit_id"],
+        "submitted_at": r.get("submitted_at") or "1970-01-01T00:00:00Z",
+    }
+
+
 def gather(repo, number):
     if not repo:
         repo = gh("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
@@ -182,17 +195,10 @@ def gather(repo, number):
     commit = gh("api", f"{base}/commits/{head}")
     runs = gh("api", "--paginate", "--slurp", f"{base}/commits/{head}/check-runs?per_page=100")
     return {
+        "pull": {"state": pull["state"], "draft": pull["draft"], "merged": pull.get("merged", False)},
         "head_sha": head,
         "head_committed_at": commit["commit"]["committer"]["date"],
-        "reviews": [
-            {
-                "author": (r.get("user") or {}).get("login"),
-                "state": r["state"],
-                "commit_id": r["commit_id"],
-                "submitted_at": r.get("submitted_at") or "1970-01-01T00:00:00Z",
-            }
-            for r in paged(f"{base}/pulls/{number}/reviews?per_page=100")
-        ],
+        "reviews": [review_of(r) for r in paged(f"{base}/pulls/{number}/reviews?per_page=100")],
         "threads": threads(owner, name, number),
         "checks": [
             {"name": c["name"], "status": c["status"], "conclusion": c["conclusion"]}

@@ -48,12 +48,17 @@ def instant(stamp):
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def copilot_reasons(snap):
-    head = snap["head_sha"]
-    passes = sorted(
-        (r for r in snap["reviews"] if is_copilot(r["author"]) and r["state"] != "PENDING"),
+def copilot_passes(reviews):
+    """Copilot's submitted reviews, oldest first: one per Copilot pass."""
+    return sorted(
+        (r for r in reviews if is_copilot(r["author"]) and r["state"] != "PENDING"),
         key=lambda r: instant(r["submitted_at"]),
     )
+
+
+def copilot_reasons(snap):
+    head = snap["head_sha"]
+    passes = copilot_passes(snap["reviews"])
     latest = passes[-1] if passes else None
     if latest and latest["commit_id"] == head:
         return []

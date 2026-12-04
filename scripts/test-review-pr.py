@@ -258,12 +258,10 @@ def test_the_security_prompt_is_filled_with_base_and_head():
 
 
 def test_the_autofix_prompt_is_filled():
-    """the Auto-fix prompt carries the PR, its branch and the on-push sentence"""
-    text = rp.autofix_prompt("https://github.com/o/r/pull/42", 42, "feat/x", False)
-    return check(
-        "HEAD:feat/x" in text and "does not review on push" in text and "{" + "pr_url}" not in text,
-        "prompt not filled",
-    )
+    """the Auto-fix prompt carries the PR, its branch and the pass cap, with no placeholder left"""
+    text = rp.autofix_prompt("https://github.com/o/r/pull/42", 42, "feat/x")
+    left = re.findall(r"\{(pr_url|pr_number|head_ref|pass_cap|on_push)\}", text)
+    return check("HEAD:feat/x" in text and f"pass {rp.PASS_CAP}" in text and not left, f"left {left}")
 
 
 # ---------------------------------------------------------------- the summary, as its readers read it
@@ -446,8 +444,9 @@ REPO, PR = "o/r", 74
 class FakeGitHub:
     def __init__(self, draft=True, rules=(), timeline_fails=False, claude=None,
                  readback=None, comments_break=False, prior=(), push_on_ready=False, readback_fails=False,
-                 timeline_fails_once=False, ruleset_silent=False):
+                 timeline_fails_once=False, ruleset_silent=False, reviews=(), processes=()):
         self.readback_fails = readback_fails
+        self.reviews, self.processes = list(reviews), list(processes)
         self.timeline_fails_once, self.ruleset_silent = timeline_fails_once, ruleset_silent
         self.draft, self.rules, self.timeline_fails = draft, list(rules), timeline_fails
         self.claude, self.readback, self.comments_break = claude, readback, comments_break
@@ -493,6 +492,10 @@ class FakeGitHub:
                 self.timeline_fails_once = False
                 return done(code=1, err="HTTP 502: Bad Gateway")
             return js([self.events])
+        if a[:2] == ["gh", "api"] and a[-1].startswith(f"repos/{REPO}/pulls/{PR}/reviews"):
+            return js([self.reviews])
+        if a[0] == "ps":
+            return done("\n".join(self.processes) + "\n")
         if a[:2] == ["gh", "api"] and "/rules/branches/" in a[-1]:
             return js([{"type": "copilot_code_review", "parameters": p} for p in self.rules])
         if a[:3] == ["gh", "pr", "edit"]:
@@ -526,11 +529,14 @@ class FakeGitHub:
 RUN_NAME = f"{PR}-{HEAD[:7]}-20261115T100000Z"
 
 
-def finish(fake, code=CODE_OK, sec=SEC_CLEAN, clock=None, parent=None):
+def finish(fake, code=CODE_OK, sec=SEC_CLEAN, clock=None, parent=None, top=None):
     """Run `finish` end to end against the fake. Returns (exit code, stderr).
 
     The run directory sits in `parent` (a fresh temporary directory when none
     is given), named as `prepare` names one, so its siblings are earlier runs.
+    With `top`, the manifest names that checkout, so a Ready run starts the
+    Copilot loop; `fake.spawned` records each start and `fake.out` the local
+    summary.
     """
     import contextlib
     import io
@@ -543,12 +549,14 @@ def finish(fake, code=CODE_OK, sec=SEC_CLEAN, clock=None, parent=None):
         (run_dir / "manifest.json").write_text(_json.dumps({
             "repo": REPO, "pr": PR, "head": HEAD, "head_ref": "feat/x", "base_ref": "main",
             "title": "t", "url": f"https://github.com/{REPO}/pull/{PR}", "scope": "full", "since": None,
-            "candidates": [], "chain_note": None, "criteria": None,
+            "candidates": [], "chain_note": None, "criteria": None, "top": top,
             "reports": {"code": str(run_dir / "code-report.md"), "security": str(run_dir / "security-report.md")},
         }))
-        real_run, real_wait = rp.subprocess.run, rp.wait_for
+        real_run, real_wait, real_spawn = rp.subprocess.run, rp.wait_for, rp.spawn
         real_now = getattr(rp, "now", None)
         rp.subprocess.run = fake
+        fake.spawned = []
+        rp.spawn = lambda args, log: fake.spawned.append((args, str(log))) or 4242
         rp.wait_for = lambda predicate, seconds, step=10: predicate()
         if clock and real_now:
             rp.now = lambda: clock
@@ -560,9 +568,10 @@ def finish(fake, code=CODE_OK, sec=SEC_CLEAN, clock=None, parent=None):
         except BaseException as exc:  # an escape is the failure these cases exist to catch
             code_ = f"escaped: {exc!r}"
         finally:
-            rp.subprocess.run, rp.wait_for = real_run, real_wait
+            rp.subprocess.run, rp.wait_for, rp.spawn = real_run, real_wait, real_spawn
             if real_now:
                 rp.now = real_now
+        fake.out = out.getvalue()
         return code_, err.getvalue()
 
 
@@ -738,6 +747,95 @@ def test_a_push_while_marking_ready_returns_the_pr_to_draft():
     fake = FakeGitHub(push_on_ready=True)
     code, err = finish(fake)
     return check(code == 1 and fake.draft and not fake.summaries(), f"exit {code}, draft {fake.draft}, {err}")
+
+
+def copilot_pass(commit, at="2026-11-15T09:30:00Z"):
+    return {"user": {"login": "copilot-pull-request-reviewer[bot]"}, "state": "COMMENTED",
+            "commit_id": commit, "submitted_at": at}
+
+
+def edits(fake):
+    return [c for c in fake.calls if c[:3] == ["gh", "pr", "edit"]]
+
+
+def test_copilot_is_not_asked_again_for_a_head_its_latest_pass_is_on():
+    """a re-review of a head Copilot has already passed over asks for no second pass on it"""
+    prior = rp.compose(facts(head="aaaaaaa" + HEAD[7:]))
+    fake = FakeGitHub(draft=False, reviews=[copilot_pass(HEAD)],
+                      prior=[{"id": 1, "body": prior, "created_at": "2026-11-15T09:00:00Z", "url": "u1"}])
+    code, err = finish(fake)
+    posted = fake.summaries()[-1]["body"] if fake.summaries() else ""
+    return check(code == 0 and not edits(fake) and "Copilot did not run" not in posted,
+                 f"exit {code}, edits {len(edits(fake))}, {err}")
+
+
+def test_copilot_is_not_asked_past_the_pass_cap():
+    """with PASS_CAP passes made, a Ready run asks Copilot for no more"""
+    prior = rp.compose(facts(head="aaaaaaa" + HEAD[7:]))
+    passes = [copilot_pass("aaaaaaa" + HEAD[7:], f"2026-11-15T09:3{n}:00Z") for n in range(rp.PASS_CAP)]
+    fake = FakeGitHub(draft=False, reviews=passes,
+                      prior=[{"id": 1, "body": prior, "created_at": "2026-11-15T09:00:00Z", "url": "u1"}])
+    code, err = finish(fake)
+    posted = fake.summaries()[-1]["body"] if fake.summaries() else ""
+    return check(code == 0 and not edits(fake) and "Copilot did not run" not in posted,
+                 f"exit {code}, edits {len(edits(fake))}, {err}")
+
+
+def test_copilot_is_asked_for_a_head_it_has_not_seen_below_the_cap():
+    """a head newer than Copilot's latest pass, below the cap, gets a request"""
+    prior = rp.compose(facts(head="aaaaaaa" + HEAD[7:]))
+    fake = FakeGitHub(draft=False, reviews=[copilot_pass("aaaaaaa" + HEAD[7:])],
+                      prior=[{"id": 1, "body": prior, "created_at": "2026-11-15T09:00:00Z", "url": "u1"}])
+    code, err = finish(fake)
+    return check(code == 0 and len(edits(fake)) == 1, f"exit {code}, edits {len(edits(fake))}, {err}")
+
+
+def test_a_ready_run_starts_the_copilot_loop_from_its_checkout():
+    """a Ready run starts one Copilot loop for the PR, in the run's checkout, logging under the workdir"""
+    with tempfile.TemporaryDirectory() as top:
+        fake = FakeGitHub()
+        code, err = finish(fake, top=top)
+    args, log = fake.spawned[0] if fake.spawned else ([], "")
+    ok = (
+        code == 0 and len(fake.spawned) == 1 and args[1].endswith("copilot-loop.py")
+        and args[2:] == ["--pr", str(PR), "--repo", REPO, "--top", top]
+        and log.startswith(str(Path(top) / rp.WORKDIR))
+    )
+    return check(ok, f"exit {code}, spawned {fake.spawned}, {err}")
+
+
+def test_a_running_copilot_loop_is_not_started_twice():
+    """a loop already running for this PR is left to run, and no second one starts"""
+    running = f"  4100 {sys.executable} {rp.LOOP} --pr {PR} --repo {REPO} --top /w"
+    with tempfile.TemporaryDirectory() as top:
+        fake = FakeGitHub(processes=[running])
+        code, err = finish(fake, top=top)
+    return check(code == 0 and not fake.spawned and "4100" in fake.out, f"exit {code}, spawned {fake.spawned}")
+
+
+def test_another_prs_loop_is_not_mistaken_for_this_ones():
+    """a loop for PR 741 does not stop PR 74's from starting"""
+    other = f"  4100 {sys.executable} {rp.LOOP} --pr {PR}1 --repo {REPO} --top /w"
+    with tempfile.TemporaryDirectory() as top:
+        fake = FakeGitHub(processes=[other])
+        code, err = finish(fake, top=top)
+    return check(code == 0 and len(fake.spawned) == 1, f"exit {code}, spawned {fake.spawned}")
+
+
+def test_a_shell_that_mentions_the_loop_is_not_mistaken_for_one():
+    """a shell whose command line names the loop, as a Bash tool call's does, is not a running loop"""
+    shell = f"  4100 /bin/zsh -c python3 {rp.LOOP} --pr {PR} --repo {REPO} --top /w; echo done"
+    with tempfile.TemporaryDirectory() as top:
+        fake = FakeGitHub(processes=[shell])
+        code, err = finish(fake, top=top)
+    return check(code == 0 and len(fake.spawned) == 1, f"exit {code}, spawned {fake.spawned}")
+
+def test_a_blocking_review_starts_no_copilot_loop():
+    """a Draft outcome starts no loop: the review round owns the PR"""
+    with tempfile.TemporaryDirectory() as top:
+        fake = FakeGitHub()
+        code, err = finish(fake, code=CODE_BLOCKING, top=top)
+    return check(code == 0 and fake.draft and not fake.spawned, f"exit {code}, spawned {fake.spawned}")
 
 
 def main():

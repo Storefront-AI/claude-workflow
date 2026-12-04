@@ -1,6 +1,6 @@
 ---
 name: review-pr
-description: Run the local code review and the security review on a pull request with fresh-context reviewers and the spec-drift question, reviewing only the commits since the last Ready review when one passed, mark the PR ready when nothing blocks, hand it to Copilot and a cloud Auto-fix session, and post one summary comment that carries /finalize-pr's Criteria when it handed off. The only skill that marks a PR ready. Use when the user says "/review-pr", or when /review-round runs a round. Not for addressing or replying to review comments on a PR.
+description: Run the local code review and the security review on a pull request with fresh-context reviewers and the spec-drift question, reviewing only the commits since the last Ready review when one passed, mark the PR ready when nothing blocks, hand it to Copilot, a cloud Auto-fix session and the Copilot loop, and post one summary comment that carries /finalize-pr's Criteria when it handed off. The only skill that marks a PR ready. Use when the user says "/review-pr", or when /review-round runs a round. Not for addressing or replying to review comments on a PR.
 ---
 
 # Review PR
@@ -13,7 +13,7 @@ and nothing either found blocks.
 
 Everything mechanical lives in [review-pr.py](../../scripts/review-pr.py): the pre-flight, the scope,
 the candidate Specs, both reviewer prompts, the verdict, the ready state, the Copilot request, the
-Auto-fix session and the summary. This session does the three things that need a model: dispatch the
+Auto-fix session, the Copilot loop and the summary. This session does the three things that need a model: dispatch the
 code reviewer, walk the security chain, and, in a project with no reviewer agent, run the fallback
 review. Keep it that way. Do not read the prompt files, the references they come from, or the
 script's source: what this session holds is what every review round pays for.
@@ -136,7 +136,7 @@ python3 <scripts>/review-pr.py finish --run {run} --reviewer {name} \
 `--security` names the entry that produced the result, never one that was skipped.
 
 It decides the verdict, sets the PR ready or draft and reads it back, and, on a ready PR, requests
-Copilot and starts or reuses the Auto-fix session. Then it posts the summary and reads it back. It
+Copilot, starts or reuses the Auto-fix session, and starts the Copilot loop unless one is running. Then it posts the summary and reads it back. It
 prints the local summary: relay it as it is. Exit 1 → relay its `✘` line and the line under it,
 which says what reached the PR. Usually nothing was posted and the PR is a draft. When a `Ready`
 summary may have been posted but could not be read back, the PR stays ready: a draft under a `Ready`
@@ -157,11 +157,19 @@ So a reader can check the script against the workflow's rules without reading it
 - **Not blocking** → the PR is marked ready and read back. If it still reads as a draft, the
   outcome is `Draft`, because `/merge-pr` stops on drafts. **Blocking** → it stays a draft, or is
   returned to one.
-- **Copilot and Auto-fix only follow a PR read back as ready.** Copilot is requested by the
-  repository's ruleset when one applies, and by `gh pr edit --add-reviewer @copilot` otherwise,
-  never by a comment. An Auto-fix session still running on the PR is reused; one session per PR. A new one starts only
+- **Copilot, Auto-fix and the Copilot loop only follow a PR read back as ready.** Copilot is
+  requested by the repository's ruleset when one applies, and by `gh pr edit --add-reviewer
+  @copilot` otherwise, never by a comment, and not at all when its latest pass is already on the head
+  or it has made its three passes. An Auto-fix session still running on the PR is reused; one session per PR. A new one starts only
   when the earlier one answers that it is gone: a reuse that times out is reported as unconfirmed.
   Each line says what was read back, never what was attempted.
+- **The Copilot loop** ([copilot-loop.py](../../scripts/copilot-loop.py)) is a detached process,
+  one per PR, found in the process table rather than a lock file. It reads the PR every minute or
+  five, costs no model tokens, and does two things: once Auto-fix has answered a Copilot pass and
+  pushed, it asks Copilot for the next one, up to three; once Copilot is done with a head no summary
+  names, it starts `/review-round` in a background session. So Auto-fix's commits get one review at
+  the end, not one per pass. It exits when the PR is merged or closed, and its log is
+  `.claude/review-pr/loop-{pr}.log` in the checkout.
 - **The summary** is the shape `CONTRACTS.md` gives under **The `/review-pr` summary comment**: a
   new comment on every run, never an edit. With `--criteria` it carries `/finalize-pr`'s report
   unchanged; without, the `Criteria:` line names where they were last proven and no earlier report

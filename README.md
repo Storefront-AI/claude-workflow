@@ -85,6 +85,9 @@ the repo is offered both plugins when they first trust the workspace:
       /review-round     →  fix what the last review blocked on, push, review again; at most three
       /review-pr        →  code review, security review and spec drift; the only skill that marks ready;
                            hands the PR to Copilot and a cloud Auto-fix session that answers it
+  └ per ready PR, the Copilot loop (a local process, no model):
+      asks Copilot for each later pass once Auto-fix has answered the last, then starts
+      /review-round once Copilot is done with a head no review has seen
 /merge-stack         →  land the batch in dependency order, tearing down worktrees
 ```
 
@@ -233,8 +236,15 @@ the Claude GitHub App on the repository and cloud sessions on the plan; without 
 ready and the summary says Auto-fix did not start. Copilot is the only reviewer the session's
 commits meet, so `/merge-pr` and `/merge-stack` refuse a head newer than the latest `/review-pr`
 summary, merge with `--match-head-commit`, and stop the session before they touch the branch.
-Repositories with a Copilot ruleset that reviews on push get every pass; without one, Copilot sees
-the first push only.
+
+**Nobody has to start the review of Auto-fix's commits.** `/review-pr` also starts the Copilot loop
+(`scripts/copilot-loop.py`), a detached process that polls the PR and holds no model. Once the
+Auto-fix session has answered a Copilot pass (no pass on its way, no Copilot thread unanswered, no
+check running) and pushed, it asks Copilot for the next pass, up to three, which a ruleset that
+reviews on push does by itself. Once Copilot is done with a head that no `/review-pr` summary
+names, it starts `/review-round` in a background session. So every Auto-fix commit is reviewed once,
+at the end of Copilot's passes, rather than once per pass, and the review that used to ask Copilot
+for its next pass no longer runs for that alone.
 
 **Nothing discards work to tidy up.** `claude rm` keeps a worktree that holds uncommitted changes
 or unpushed commits, and for unpushed commits it prints the `--discard-unpushed` value that would
