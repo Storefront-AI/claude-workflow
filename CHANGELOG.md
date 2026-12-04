@@ -33,6 +33,16 @@ session of its own.
   by hand. The code reviewer's prompt moves to `references/code-review-prompt.md`. Both reviewers end
   their reply with one `FINDING:` line per finding, described in `CONTRACTS.md` under **The reviewer
   reports**; the security prompt is now version 3.
+- **The Copilot loop.** A ready PR no longer waits for a person to start the review of Auto-fix's
+  commits. `/review-pr` starts `scripts/copilot-loop.py`, a detached process, one per PR, that polls
+  the PR and holds no model. When the Auto-fix session has answered a Copilot pass and pushed, it
+  asks Copilot for the next pass, up to three; when Copilot is done with a head no summary names, it
+  starts `/review-round` in a background session. In a repository whose ruleset does not review on
+  push, a `/review-pr` run was what asked Copilot for each later pass, so every pass cost a review
+  started by hand (three on #74, one of them while Auto-fix was still pushing). Now the code and
+  security reviewers read all of Auto-fix's commits once, after Copilot's last pass. `/review-pr` no
+  longer asks Copilot for a pass on a head its latest pass is already on, or past the third. The
+  Auto-fix prompt, now version 3, tells every session that each push brings the next pass.
 - A round holds an Auto-fix session before it pushes a fix, so two sessions never push to one
   branch. `/merge-pr` and `/merge-stack` stop and remove every session in a worktree, the review
   rounds included.

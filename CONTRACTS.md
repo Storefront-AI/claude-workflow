@@ -723,7 +723,7 @@ Scope: {full | since {the last Ready summary's head, first 7}}
 Criteria: {proven on this head by /finalize-pr: {V} verified, {W} weak, {M} manual, {U} unverified | not re-proven on this head; last proven on {sha, first 7}}
 Reviewer: `{the project agent's frontmatter name, or code-review}` — {approved | changes_requested}, {C} Critical, {H} High
 Security: `{vendor} ({model})` — {H} High, {M} Medium, {L} Low
-Copilot: {requested by the repository's ruleset | requested by /review-pr | did not run: {why} | not requested: Draft}{; later passes: on push | ; later passes: none, the repository does not review on push}
+Copilot: {requested by the repository's ruleset | requested by /review-pr | not requested: Copilot's latest pass is on this head | not requested: Copilot has made its 3 passes | did not run: {why} | not requested: Draft}{; later passes: on push | ; later passes: requested by the Copilot loop}
 Auto-fix: {[session_…](https://claude.ai/code/session_…) — {started | already watching | reuse unconfirmed: {why}; no new session started} | not started: {why} | not started: Draft}
 
 ### Criteria
@@ -766,7 +766,9 @@ PR read back as ready before the comment was posted. It does not mean Copilot is
 reviews a PR only once it is ready, and the Auto-fix session answers it after this comment is
 posted. A later push needs a later summary: an earlier `Ready` says nothing about a commit it did
 not see, and `/merge-pr` and `/merge-stack` refuse a head the latest summary does not name. That is
-what stops an Auto-fix session's commits merging without the code and security reviews.
+what stops an Auto-fix session's commits merging without the code and security reviews. On a ready
+PR, the Copilot loop that `/review-pr` leaves running starts the `/review-round` that posts it, once
+Copilot is done with the new head.
 
 ## The reviewer reports
 

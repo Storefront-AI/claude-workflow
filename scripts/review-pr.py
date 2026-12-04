@@ -35,9 +35,9 @@ abort is the stop the session itself reaches: a code reviewer that returned
 no sentinels, or a security chain where no entry produced a result.
 
 finish reads both reports, decides the verdict, sets the PR ready or draft and
-reads it back, hands a ready PR to Copilot and an Auto-fix session, posts the
-summary CONTRACTS.md describes and reads it back, and prints the local
-summary.
+reads it back, hands a ready PR to Copilot, an Auto-fix session and the Copilot
+loop (copilot-loop.py), posts the summary CONTRACTS.md describes and reads it
+back, and prints the local summary.
 
 A stop is never a pass. Wherever prepare or finish stops, it posts nothing,
 returns a ready PR to draft and reads it back, and exits 1 with a `✘` line.
@@ -83,13 +83,9 @@ CRITERION_STATE = re.compile(r"^- (verified|weak|manual|unverified)\s", re.M)
 
 STOPWORDS = {"the", "and", "for", "with", "from", "into", "that", "this", "its", "not", "are", "was"}
 
-ON_PUSH = {
-    True: "reviews every push to a ready PR, so each push you make brings the next Copilot pass",
-    False: (
-        "does not review on push, so expect no Copilot pass after your first push; push once and do "
-        "not wait for another"
-    ),
-}
+# The Auto-fix prompt is filled with this, and copilot-loop.py asks for no pass
+# past it, so the session and the loop stop at the same pass.
+PASS_CAP = 3
 
 
 class Stop(Exception):
@@ -380,10 +376,10 @@ def security_prompt(pr, base, head):
     return fill(template, {"pr_number": str(pr), "base": base, "head": head})
 
 
-def autofix_prompt(url, pr, head_ref, on_push):
+def autofix_prompt(url, pr, head_ref):
     template = prompt_of((ROOT / "references" / "autofix-instructions.md").read_text(encoding="utf-8"))
     return fill(template, {
-        "pr_url": url, "pr_number": str(pr), "head_ref": head_ref, "on_push": ON_PUSH[on_push],
+        "pr_url": url, "pr_number": str(pr), "head_ref": head_ref, "pass_cap": str(PASS_CAP),
     })
 
 
@@ -514,8 +510,27 @@ def wait_for(predicate, seconds, step=10):
         time.sleep(step)
 
 
-def hand_to_copilot(repo, pr, base_ref, before_ready, last_summary_at):
-    """(ran, why, line, on_push) for the Copilot step.
+def request_copilot(repo, pr):
+    """Ask Copilot for a pass and read the request back. None, or why it did not take.
+
+    Never an `@copilot` comment: only the reviewer API makes a review request.
+    """
+    asked = copilot_requests(repo, pr)
+    proc = run("gh", "pr", "edit", str(pr), "--repo", repo, "--add-reviewer", "@copilot", check=False)
+    if proc.returncode != 0:
+        return ((proc.stderr or proc.stdout).strip().splitlines() or ["`gh pr edit` failed"])[-1]
+    if not wait_for(lambda: new_since(repo, pr, asked), 20, step=5):
+        return "the request returned success and no review_requested event followed"
+    return None
+
+
+def copilot_passes(repo, pr):
+    reviews = [merge_gate.review_of(r) for r in paged(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")]
+    return merge_gate.clean_predicate.copilot_passes(reviews)
+
+
+def hand_to_copilot(repo, pr, head, base_ref, before_ready, last_summary_at):
+    """(ran, why, line) for the Copilot step.
 
     before_ready is the request snapshot taken just before this run marked the
     PR ready, or None when it was ready already. Then a ruleset that reviews on
@@ -523,6 +538,10 @@ def hand_to_copilot(repo, pr, base_ref, before_ready, last_summary_at):
     both timestamps are GitHub's. UNREAD means the snapshot failed: with no
     baseline, every earlier request would look new, so nothing is credited to
     the ruleset and the explicit request, which reads its own baseline, runs.
+
+    A pass Copilot has already made on this head, or one past PASS_CAP, is not
+    asked for: the first repeats a review of the same commit, and the second is
+    one the Auto-fix session is told not to answer with a push.
     """
     try:
         rules = gh_json("api", f"repos/{repo}/rules/branches/{base_ref}")
@@ -530,30 +549,27 @@ def hand_to_copilot(repo, pr, base_ref, before_ready, last_summary_at):
         auto, on_push, rules_error = bool(params), any(p.get("review_on_push") for p in params), None
     except (Stop, ValueError) as exc:
         auto, on_push, rules_error = False, False, str(exc)
-    later = (
-        "; later passes: on push" if on_push
-        else "; later passes: none, the repository does not review on push"
-    )
+    later = "; later passes: on push" if on_push else "; later passes: requested by the Copilot loop"
     if auto and isinstance(before_ready, dict) and wait_for(lambda: new_since(repo, pr, before_ready), 60):
-        return True, None, "requested by the repository's ruleset" + later, on_push
+        return True, None, "requested by the repository's ruleset" + later
     if auto and before_ready is None and last_summary_at and any(
         at >= last_summary_at for at in copilot_requests(repo, pr).values()
     ):
-        return True, None, "requested by the repository's ruleset" + later, on_push
-    asked = copilot_requests(repo, pr)
-    proc = run("gh", "pr", "edit", str(pr), "--repo", repo, "--add-reviewer", "@copilot", check=False)
-    if proc.returncode == 0 and wait_for(lambda: new_since(repo, pr, asked), 20, step=5):
-        return True, None, "requested by /review-pr" + later, on_push
-    if proc.returncode != 0:
-        why = ((proc.stderr or proc.stdout).strip().splitlines() or ["`gh pr edit` failed"])[-1]
-    else:
-        why = "the request returned success and no review_requested event followed"
+        return True, None, "requested by the repository's ruleset" + later
+    passes = copilot_passes(repo, pr)
+    if len(passes) >= PASS_CAP:
+        return True, None, f"not requested: Copilot has made its {PASS_CAP} passes"
+    if passes and passes[-1]["commit_id"] == head:
+        return True, None, "not requested: Copilot's latest pass is on this head" + later
+    why = request_copilot(repo, pr)
+    if why is None:
+        return True, None, "requested by /review-pr" + later
     if rules_error:
         why += f" (reading the Copilot rules failed: {rules_error})"
-    return False, why, f"did not run: {why}", on_push
+    return False, why, f"did not run: {why}"
 
 
-def start_autofix(found, url, pr, head, head_ref, on_push):
+def start_autofix(found, url, pr, head, head_ref):
     """The Auto-fix line."""
     session = merge_gate.autofix(found)["session"]
     if session:
@@ -582,7 +598,7 @@ def start_autofix(found, url, pr, head, head_ref, on_push):
         return "not started: `script` is not on PATH, and `claude --cloud` needs a terminal"
     try:
         proc = run(
-            "script", "-q", "/dev/null", "claude", "--cloud", autofix_prompt(url, pr, head_ref, on_push),
+            "script", "-q", "/dev/null", "claude", "--cloud", autofix_prompt(url, pr, head_ref),
             stdin="", check=False, timeout=120,
         )
     except subprocess.TimeoutExpired:
@@ -594,6 +610,45 @@ def start_autofix(found, url, pr, head, head_ref, on_push):
         tail = (proc.stdout + proc.stderr).strip().splitlines()[-1:] or ["no output"]
         return f"not started: {tail[0][:200]}"
     return f"[{m.group(1)}](https://claude.ai/code/{m.group(1)}) — started"
+
+
+LOOP = HERE / "copilot-loop.py"
+
+
+def find_loop(repo, pr):
+    """The pid of a Copilot loop already running for this PR, or None.
+
+    The process table is the record, as the session list is for review rounds,
+    so a loop that died leaves nothing behind to clear. A loop is a process
+    whose script is the loop: a shell running a command that only mentions
+    one has `-c` in that place, and is not one.
+    """
+    loop = re.compile(rf"\S+ {re.escape(str(LOOP))} --pr {pr} --repo {re.escape(repo)} --top ")
+    for line in run("ps", "-axo", "pid=,command=").stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if loop.match(command.lstrip()):
+            return int(pid)
+    return None
+
+
+def spawn(args, log):
+    """Start a process that outlives this one, writing to `log`. Returns its pid."""
+    with open(log, "a", encoding="utf-8") as out:
+        return subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+        ).pid
+
+
+def start_loop(repo, pr, top):
+    """The Loop line: start copilot-loop.py for a ready PR, or name the one already running."""
+    if not top:
+        return "not started: the run's manifest names no checkout"
+    pid = find_loop(repo, pr)
+    if pid:
+        return f"already running (pid {pid})"
+    log = Path(top) / WORKDIR / f"loop-{pr}.log"
+    pid = spawn([sys.executable, str(LOOP), "--pr", str(pr), "--repo", repo, "--top", str(top)], log)
+    return f"started (pid {pid}); log {log}"
 
 
 def post(repo, pr, body):
@@ -733,7 +788,7 @@ def prepare(view, repo, default, criteria, full):
         "base_ref": base_ref, "default": default, "scope": scope["scope"], "since": scope["since"],
         "range": rng, "security_base": security_base, "tracker": tracker, "parent": parent,
         "candidates": specs, "chain": [list(e) for e in entries], "chain_note": chain_note,
-        "agents": agents, "run": str(run_dir),
+        "agents": agents, "run": str(run_dir), "top": str(top),
         "prompts": {"code": str(files["code-prompt"]), "security": str(files["security-prompt"])},
         "reports": {"code": str(files["code-report"]), "security": str(files["security-report"])},
         "criteria": str(criteria_file) if criteria_file else None,
@@ -805,16 +860,19 @@ def cmd_finish(run_dir, reviewer, security_entry, skipped):
     copilot_ran, copilot_why = None, None
     if outcome == "Ready":
         last_at = found[-1]["created_at"] if found else None
-        copilot_ran, copilot_why, copilot_line, on_push = best_effort(
-            lambda: hand_to_copilot(repo, pr, manifest["base_ref"], before_ready, last_at),
-            lambda why: (False, why, f"did not run: {why}", False),
+        copilot_ran, copilot_why, copilot_line = best_effort(
+            lambda: hand_to_copilot(repo, pr, head, manifest["base_ref"], before_ready, last_at),
+            lambda why: (False, why, f"did not run: {why}"),
         )
         autofix_line = best_effort(
-            lambda: start_autofix(found, manifest["url"], pr, head, manifest["head_ref"], on_push),
+            lambda: start_autofix(found, manifest["url"], pr, head, manifest["head_ref"]),
             lambda why: f"not started: {why}",
         )
+        loop_line = best_effort(
+            lambda: start_loop(repo, pr, manifest.get("top")), lambda why: f"not started: {why}",
+        )
     else:
-        copilot_line, autofix_line = "not requested: Draft", "not started: Draft"
+        copilot_line, autofix_line, loop_line = "not requested: Draft", "not started: Draft", "not started: Draft"
 
     criteria = None
     if manifest.get("criteria") and Path(manifest["criteria"]).is_file():
@@ -858,10 +916,12 @@ def cmd_finish(run_dir, reviewer, security_entry, skipped):
         f"Outcome:  {outcome_line}",
         f"Copilot:  {copilot_line}",
         f"Auto-fix: {autofix_line}",
+        f"Loop:     {loop_line}",
         "",
         "Next: " + (
-            "Auto-fix is answering Copilot; when it posts \"## Auto-fix — Clean\", run /review-round "
-            f"{pr} if it pushed, then /merge-pr" if outcome == "Ready"
+            "Auto-fix answers Copilot, and the Copilot loop asks for each later pass, then starts "
+            f"/review-round {pr} once Copilot is done with a head no summary names. /merge-pr when "
+            "the latest summary is Ready on the head" if outcome == "Ready"
             else f"/review-round {pr} fixes the blocking findings in a new session (a round already running starts it)"
         ),
     ]

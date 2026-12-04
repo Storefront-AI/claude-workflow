@@ -1,9 +1,9 @@
 # Auto-fix instructions
 
-**Version:** 2
+**Version:** 3
 
 The prompt `/review-pr` starts an Auto-fix session with, through `claude --cloud`. Fill in
-`{pr_url}`, `{pr_number}`, `{head_ref}` and `{on_push}`; change nothing else. A change to the prompt
+`{pr_url}`, `{pr_number}`, `{head_ref}` and `{pass_cap}`; change nothing else. A change to the prompt
 bumps the version.
 
 Claude Code's own Auto-fix tells a session to fix every CI failure and review comment. This prompt
@@ -14,9 +14,10 @@ session did on gr4vy/gr4ce#469, where it was first run:
   (`claude/pr-469-auto-fix-…`), pushes it to the remote, and a push there does not update the PR.
   The probe session had to push to the head branch explicitly and still left its own branch behind.
 - **It works through GitHub's MCP tools, not `gh`.** It replied to and resolved threads that way.
-  It has no tool to request a reviewer, so a later Copilot pass happens only if the repository
-  reviews on push. `{on_push}` tells it which, so it counts passes rather than waiting for one that
-  will never come.
+  It has no tool to request a reviewer. The Copilot loop (`scripts/copilot-loop.py`), running where
+  `/review-pr` ran, asks for each later pass once every thread of the last one has a reply and every
+  check has finished, so an answer left unposted holds the next pass back. A repository that reviews
+  on push asks by itself.
 - **Its replies post as the founder**, labelled as written by Claude Code, so a reply has to state
   a fix or a reason on its own. A thread resolved with no reply reads as the founder waving it off.
 - **A message does not hold it; the draft state does.** On jb-storefront/claude-workflow#74 a review
@@ -63,8 +64,10 @@ Failing checks
 The pass cap
 - A Copilot pass is one review by copilot-pull-request-reviewer[bot]. Count every one on this PR,
   including any submitted before you started.
-- This repository {on_push}.
-- After the third pass, push nothing more for any reason. Keep replying, and keep resolving Copilot
+- Each push you make brings the next pass: the repository asks on push, or the workflow asks once
+  every thread has your reply and every check has finished. So answer every thread of a pass, the
+  ones you decline included, before you wait for the next.
+- After pass {pass_cap}, push nothing more for any reason. Keep replying, and keep resolving Copilot
   threads you have replied to.
 
 When to report
